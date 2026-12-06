@@ -13,6 +13,18 @@ import {
   type CatFaceModels,
   type Precision,
 } from './catLandmarks';
+import { detectBodyKeypoints, loadAnimalPose, type AnimalPoseModel } from './animalPose';
+import {
+  DEFAULT_FRONT_REGION,
+  buildFrontRegion,
+  estimateOrientation,
+  groundContactY,
+  keypointSetsCoincide,
+  rasterizeFrontRegion,
+  type FrontRegion,
+  type Orientation,
+} from './frontRegion';
+import { KP, SKELETON, type Keypoint } from './keypoints';
 import {
   computeMaskedWhiteness,
   computeSampleRegion,
@@ -24,7 +36,7 @@ import {
 } from './whiteness';
 
 /** How a cat's whiteness was measured. */
-type Method = 'landmarks' | 'box';
+type Method = 'keypoints' | 'landmarks' | 'box';
 
 type DetectedCat = {
   box: [number, number, number, number]; // x, y, w, h
@@ -39,6 +51,13 @@ type DetectedCat = {
   landmarks?: CatLandmarks;
   headPolygon?: Point[];
   confidence?: number;
+  /** Body keypoints (17, AP-10K) when the pose model ran, even if the region was rejected. */
+  keypoints?: Keypoint[];
+  /** Front region (face/neck/chest/front legs) built from them, when method === 'keypoints'. */
+  frontRegion?: FrontRegion;
+  orientation?: Orientation;
+  /** Why the keypoint method wasn't used for this cat (when it was enabled). */
+  keypointReason?: string;
   region: Rect; // sampled pixels, for the overlay
   frontSide: FrontSide;
   area: number;
@@ -60,6 +79,7 @@ const cfgBot = document.getElementById('cfgBot') as HTMLInputElement;
 const cfgCenter = document.getElementById('cfgCenter') as HTMLInputElement;
 const cfgFront = document.getElementById('cfgFront') as HTMLInputElement;
 const cfgLandmarks = document.getElementById('cfgLandmarks') as HTMLInputElement;
+const cfgKeypoints = document.getElementById('cfgKeypoints') as HTMLInputElement;
 
 // Initialise the settings inputs from the defaults, and read them back on analyze.
 cfgInset.value = String(Math.round(DEFAULT_CONFIG.inset * 100));
@@ -86,6 +106,7 @@ function readConfig(): Partial<WhitenessConfig> {
 
 let model: cocoSsd.ObjectDetection | null = null;
 let faceModels: CatFaceModels | null = null;
+let poseModel: AnimalPoseModel | null = null;
 let currentImage: HTMLImageElement | null = null;
 
 // The visible canvas gets overlays drawn on it, so detection and pixel
@@ -97,6 +118,23 @@ const srcCtx = srcCanvas.getContext('2d', { willReadFrequently: true })!;
 function requestedPrecision(): Precision {
   const p = new URLSearchParams(location.search).get('precision');
   return p === 'uint16' || p === 'f32' ? p : 'uint8';
+}
+
+/** Load the body-pose model on first use (≈29 MB: 14 MB model + 15 MB ONNX Runtime WASM). */
+async function ensurePoseModel(): Promise<AnimalPoseModel | null> {
+  if (poseModel) return poseModel;
+  try {
+    resultsEl.textContent = 'Loading body-pose model (about 29 MB the first time)…';
+    poseModel = await loadAnimalPose({
+      onProgress: (f) => (resultsEl.textContent = `Loading body-pose model… ${(f * 100).toFixed(0)}% of the model file`),
+    });
+  } catch (err) {
+    console.error('Body-pose model failed to load', err);
+    cfgKeypoints.checked = false;
+    cfgKeypoints.disabled = true;
+    resultsEl.textContent = 'Body-pose model failed to load — using face landmarks / bounding boxes instead.';
+  }
+  return poseModel;
 }
 
 async function loadModel() {
@@ -181,20 +219,58 @@ async function analyze() {
   const cats: DetectedCat[] = [];
   const config = readConfig();
 
-  for (const pred of predictions) {
-    if (pred.class !== 'cat' || pred.score < 0.4) continue;
+  const found = predictions.filter((pred) => pred.class === 'cat' && pred.score >= 0.4);
 
+  // Body keypoints first, for every cat, so we can spot cats that were given the same skeleton.
+  const pose = cfgKeypoints.checked ? await ensurePoseModel() : null;
+  const poses: (Keypoint[] | null)[] = [];
+  const poseNotes: (string | undefined)[] = [];
+  if (pose) {
+    resultsEl.textContent = 'Finding body keypoints…';
+    for (const pred of found) {
+      try {
+        poses.push((await detectBodyKeypoints(pose, srcCanvas, pred.bbox)).keypoints);
+      } catch (err) {
+        console.error('Body keypoints failed', err);
+        poses.push(null);
+      }
+      poseNotes.push(undefined);
+    }
+    // Overlapping cats: the model can put two skeletons on one animal. Keep the more confident one.
+    for (let i = 0; i < found.length; i++) {
+      for (let j = i + 1; j < found.length; j++) {
+        const a = poses[i];
+        const b = poses[j];
+        if (a && b && keypointSetsCoincide(a, b, found[i].bbox, found[j].bbox)) {
+          const meanScore = (k: Keypoint[]) => k.reduce((m, p) => m + p.score, 0) / k.length;
+          const loser = meanScore(a) >= meanScore(b) ? j : i;
+          poseNotes[loser] = 'keypoints duplicate another cat\'s';
+          poses[loser] = null;
+        }
+      }
+    }
+  }
+
+  for (let i = 0; i < found.length; i++) {
+    const pred = found[i];
     const [, y, w, h] = pred.bbox;
+    const kps = poses[i] ?? undefined;
+    const viaKeypoints = kps ? measureWithKeypoints(kps, pred.bbox, config) : null;
     const measured =
+      viaKeypoints?.measurement ??
       (cfgLandmarks.checked && faceModels ? await measureWithLandmarks(faceModels, pred.bbox, config) : null) ??
       measureWithBox(pred.bbox, config);
     const area = w * h;
-    const bottomY = y + h;
+    // Where the cat meets the ground: lowest reliable paw when we have keypoints, else the box bottom.
+    const bottomY = kps ? groundContactY(kps, pred.bbox) : y + h;
 
     cats.push({
       box: pred.bbox,
       score: pred.score,
       ...measured,
+      keypoints: kps,
+      orientation: kps ? estimateOrientation(kps) : undefined,
+      keypointReason: viaKeypoints?.reason ?? poseNotes[i],
       area,
       bottomY,
       closeness: 0, // filled below
@@ -245,7 +321,7 @@ async function analyze() {
 
 type Measurement = Pick<
   DetectedCat,
-  'whiteness' | 'method' | 'fallbackReason' | 'rejected' | 'landmarks' | 'headPolygon' | 'confidence' | 'region' | 'frontSide'
+  'whiteness' | 'method' | 'fallbackReason' | 'rejected' | 'landmarks' | 'headPolygon' | 'confidence' | 'frontRegion' | 'region' | 'frontSide'
 >;
 
 /** Original method: score the (inset, weighted) cat bounding box. */
@@ -259,6 +335,39 @@ function measureWithBox(
   const imageData = srcCtx.getImageData(region.x, region.y, region.w, region.h);
   const { score, frontSide } = computeWhiteness(imageData, config);
   return { whiteness: score, method: 'box', fallbackReason, rejected, region, frontSide };
+}
+
+/**
+ * Score the front of the cat — face, neck/throat, chest and front legs — built
+ * from body keypoints. Returns a reason (so the caller can fall back) when the
+ * keypoints can't support a region.
+ */
+function measureWithKeypoints(
+  kps: Keypoint[],
+  bbox: DetectedCat['box'],
+  config: Partial<WhitenessConfig>,
+): { measurement: Measurement | null; reason?: string } {
+  const built = buildFrontRegion(kps, bbox);
+  if (!built.ok) return { measurement: null, reason: built.reason };
+  // Count only pixels inside the cat's box (grown a little: detector boxes often clip paws), within the image.
+  const [bx, by, bw, bh] = bbox;
+  const padX = bw * 0.05;
+  const padY = bh * 0.05;
+  const clipX = Math.max(0, bx - padX);
+  const clipY = Math.max(0, by - padY);
+  const clip = {
+    x: clipX,
+    y: clipY,
+    w: Math.min(srcCanvas.width, bx + bw + padX) - clipX,
+    h: Math.min(srcCanvas.height, by + bh + padY) - clipY,
+  };
+  const { rect, mask, count } = rasterizeFrontRegion(built.region, clip);
+  if (count < MIN_REGION_PIXELS) return { measurement: null, reason: 'front region too small' };
+  const imageData = srcCtx.getImageData(rect.x, rect.y, rect.w, rect.h);
+  const { score } = computeMaskedWhiteness(imageData, mask, config);
+  return {
+    measurement: { whiteness: score, method: 'keypoints', frontRegion: built.region, region: rect, frontSide: 'none' },
+  };
 }
 
 /**
@@ -318,12 +427,32 @@ async function measureWithLandmarks(
 
 const MIN_REGION_PIXELS = 150;
 
+function orientationText(o?: Orientation): string {
+  if (!o) return '';
+  // The body axis (rump → nose), not necessarily where the face looks: a seated cat can turn its head to the camera.
+  const dir = o.pointsToward ? `body points ${o.pointsToward}` : o.headingDeg === null ? '' : 'body points toward/away from the camera';
+  const seen = { face: 'face visible', back: 'seen from behind', side: 'side view' }[o.viewerSees];
+  return [dir, seen].filter(Boolean).join(', ');
+}
+
 function methodSummary(cats: DetectedCat[]): string {
+  const reliable = (c: DetectedCat) => c.keypoints?.filter((k) => k.score >= DEFAULT_FRONT_REGION.minScore).length ?? 0;
   const parts = cats.map((c, i) => {
-    if (c.method === 'landmarks') {
-      return `cat ${i + 1}: head/neck (conf ${((c.confidence ?? 0) * 100).toFixed(0)}%)`;
+    if (c.method === 'keypoints') {
+      const p = c.frontRegion?.parts;
+      const bits = [
+        `${reliable(c)}/17 keypoints`,
+        p ? `${p.frontLegs} front leg${p.frontLegs === 1 ? '' : 's'}` : '',
+        orientationText(c.orientation),
+      ].filter(Boolean);
+      return `cat ${i + 1}: body keypoints (${bits.join(', ')})`;
     }
-    return `cat ${i + 1}: box${c.fallbackReason ? ` (${c.fallbackReason})` : ''}`;
+    const kpNote = c.keypointReason ? `keypoints: ${c.keypointReason}` : '';
+    if (c.method === 'landmarks') {
+      return `cat ${i + 1}: head/neck (conf ${((c.confidence ?? 0) * 100).toFixed(0)}%${kpNote ? '; ' + kpNote : ''})`;
+    }
+    const why = [kpNote, c.fallbackReason].filter(Boolean).join('; ');
+    return `cat ${i + 1}: box${why ? ` (${why})` : ''}`;
   });
   const mixed = new Set(cats.map((c) => c.method)).size > 1;
   return `<small>Method — ${parts.join('; ')}${
@@ -345,6 +474,8 @@ function drawBoxes(cats: DetectedCat[], ordered?: DetectedCat[]) {
     if (cat.method === 'landmarks' && cat.headPolygon && cat.landmarks) {
       drawHeadRegion(cat.headPolygon, cat.landmarks);
     }
+    if (cat.method === 'keypoints' && cat.frontRegion) drawFrontRegion(cat.frontRegion);
+    if (cat.keypoints) drawKeypoints(cat.keypoints);
     if (cat.rejected) drawRejected(cat.rejected);
     // Box method: sampled region (dashed) + guessed front side (solid edge on that side)
     const r = cat.region;
@@ -373,8 +504,69 @@ function drawBoxes(cats: DetectedCat[], ordered?: DetectedCat[]) {
     ctx.fillStyle = '#fff';
     ctx.font = '14px system-ui';
     const arrow = cat.frontSide === 'left' ? ' ◀' : cat.frontSide === 'right' ? ' ▶' : '';
-    ctx.fillText(`#${rank} w:${(cat.whiteness * 100).toFixed(0)}${arrow} ${cat.method === 'landmarks' ? '◉' : '▭'}`, x + 4, y - 6);
+    ctx.fillText(`#${rank} w:${(cat.whiteness * 100).toFixed(0)}${arrow} ${cat.method === 'keypoints' ? '✦' : cat.method === 'landmarks' ? '◉' : '▭'}`, x + 4, y - 6);
   });
+}
+
+/** Translucent orange union of the front region's shapes (face, neck, chest, front legs). */
+function drawFrontRegion(region: FrontRegion) {
+  // Paint the shapes opaque on a scratch layer, then composite once, so overlaps don't double up.
+  const layer = document.createElement('canvas');
+  layer.width = canvas.width;
+  layer.height = canvas.height;
+  const g = layer.getContext('2d')!;
+  g.fillStyle = g.strokeStyle = '#f5a623';
+  g.lineCap = 'round';
+  for (const c of region.capsules) {
+    g.lineWidth = c.r * 2;
+    g.beginPath();
+    g.moveTo(c.a.x, c.a.y);
+    g.lineTo(c.b.x, c.b.y);
+    g.stroke();
+  }
+  for (const poly of region.polygons) {
+    g.beginPath();
+    poly.forEach((p, i) => (i === 0 ? g.moveTo(p.x, p.y) : g.lineTo(p.x, p.y)));
+    g.closePath();
+    g.fill();
+  }
+  ctx.save();
+  ctx.globalAlpha = 0.32;
+  ctx.drawImage(layer, 0, 0);
+  ctx.restore();
+}
+
+/** Skeleton + keypoints. Dots: white = reliable (score ≥ threshold), hollow = ignored. */
+function drawKeypoints(kps: Keypoint[]) {
+  const min = DEFAULT_FRONT_REGION.minScore;
+  ctx.save();
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+  for (const [a, b] of SKELETON) {
+    if (kps[a].score >= min && kps[b].score >= min) {
+      ctx.beginPath();
+      ctx.moveTo(kps[a].x, kps[a].y);
+      ctx.lineTo(kps[b].x, kps[b].y);
+      ctx.stroke();
+    }
+  }
+  kps.forEach((p, i) => {
+    const ok = p.score >= min;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, ok ? 4 : 3, 0, Math.PI * 2);
+    if (ok) {
+      // front-of-cat points (eyes, nose, neck, front limbs) in orange, the rest in white
+      ctx.fillStyle = i <= KP.neck || (i >= KP.leftShoulder && i <= KP.rightFrontPaw) ? '#f5a623' : '#ffffff';
+      ctx.fill();
+      ctx.strokeStyle = '#000';
+      ctx.lineWidth = 1;
+    } else {
+      ctx.strokeStyle = 'rgba(255,255,255,0.5)';
+      ctx.lineWidth = 1.5;
+    }
+    ctx.stroke();
+  });
+  ctx.restore();
 }
 
 /** Hollow red dots: landmarks the model produced but we didn't trust. */

@@ -15,6 +15,7 @@ Upload or capture a photo of multiple cats → detect them → score "front whit
 - Vite + TypeScript
 - TensorFlow.js + coco-ssd for cat detection
 - Canvas overlay for visualization
+- Optional body keypoints: RTMPose-m (AP-10K, 17 points) run with onnxruntime-web, to isolate the face, neck, chest and front legs
 - Cat face-landmark models from [DanielRapp/cat-filter](https://github.com/DanielRapp/cat-filter) to isolate the head/neck/chest region
 - Simple color analysis for the whiteness score (on that region, or on the bounding-box crop as a fallback)
 - Heuristics for "front of view" (bounding-box size + vertical position)
@@ -56,6 +57,25 @@ Overlay: blue polygon = scored head/neck region, dots = eyes (green), mouth (red
 
 **Licence:** cat-filter's code is MIT, but its README notes the models were trained on data derived from the NVIDIA cat StyleGAN (CC-BY-NC), so treat them as non-commercial. See `public/models/README.md`.
 
+## Body keypoints (optional, off by default)
+
+The "Use body keypoints" checkbox runs [RTMPose-m trained on AP-10K](docs/keypoint-models.md) on every
+detected cat (17 points: eyes, nose, neck, tail root, and shoulder/elbow/paw per limb) and scores the
+**front of the cat** — face, neck/throat, chest and front legs — instead of a box or a face polygon. Method
+priority is body keypoints → face landmarks → box, per cat, and the results line says which each cat got.
+
+- Only keypoints with score ≥ 0.5 are used (on held-out data those are 94% accurate; below 0.5, under half).
+- A cat falls back to the next method when it has no reliable head, no neck/shoulder anchor, its keypoints fall
+  outside its box, or its skeleton duplicates another cat's (the model can put two skeletons on one animal when
+  cats overlap).
+- Ground contact for the closeness ranking becomes the lowest reliable paw instead of the box bottom (unvalidated).
+- First use downloads ≈29 MB (14 MB model + 15 MB ONNX Runtime WASM; ≈16 MB compressed) and takes ≈170 ms per cat
+  on one CPU thread in headless Chromium (see the doc for the full latency table).
+- Overlay: orange area = scored region; dots = keypoints (orange = front of the cat, white = rest, hollow = ignored).
+
+The investigation (candidate models, accuracy on held-out cats, browser performance, what is *not* verified) is in
+[`docs/keypoint-models.md`](docs/keypoint-models.md); scripts to reproduce it are in [`tools/keypoints/`](tools/keypoints/).
+
 ## Status
 
-Whiteness scoring lives in `src/whiteness.ts` and the landmark geometry/confidence logic in `src/headRegion.ts` (both pure, unit-tested with `npm test`); `src/catLandmarks.ts` wraps the TF.js models. Box-mode scoring has inset, top/middle/bottom row weights, centre bias, and a left/right brightness-gradient guess of the front-facing side, all configurable from the "Scoring settings" panel; those settings don't affect landmark mode (except the white threshold).
+Whiteness scoring lives in `src/whiteness.ts` and the landmark geometry/confidence logic in `src/headRegion.ts` (both pure, unit-tested with `npm test`); `src/catLandmarks.ts` wraps the TF.js models. Body keypoints: `src/keypoints.ts` (pure crop/decode maths, tested against a Python reference), `src/frontRegion.ts` (pure region/orientation geometry) and `src/animalPose.ts` (onnxruntime-web). Box-mode scoring has inset, top/middle/bottom row weights, centre bias, and a left/right brightness-gradient guess of the front-facing side, all configurable from the "Scoring settings" panel; those settings don't affect landmark mode (except the white threshold).

@@ -37,6 +37,16 @@
           <input id="cfgLandmarks" type="checkbox" checked />
           Use face landmarks (head/neck region) — falls back to the box when landmarks fail
         </label>
+        <label class="check">
+          <input id="cfgKeypoints" type="checkbox" />
+          Use body keypoints (face, neck/chest, front legs) — off by default; downloads ≈29&nbsp;MB the first
+          time, then falls back to face landmarks and the box when a cat's keypoints aren't reliable
+        </label>
+        <small>
+          Keypoint mode: orange area = scored front region (face, neck, chest, front legs), dots = the 17 body keypoints
+          (orange = front of the cat, white = rest, hollow = ignored as unreliable). Ground contact for the closeness
+          ranking is then the lowest reliable paw instead of the box bottom.
+        </small>
         <small>
           Landmark mode: blue polygon = scored head/neck region, dots = eyes (green), mouth (red), ears (purple).
           Box mode: dashed box = sampled region; blue edge = guessed front side (brighter half). The
