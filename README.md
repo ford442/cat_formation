@@ -10,14 +10,32 @@ When there is more than one cat, the one with the most white on the front of the
 
 Upload or capture a photo of multiple cats → detect them → score "front whiteness" → determine relative depth/order in the view → check whether the ordering matches the theory.
 
-## Stack (planned)
+## Stack
 
 - Vite + TypeScript
-- TensorFlow.js + coco-ssd (or MediaPipe) for cat detection
+- TensorFlow.js + coco-ssd for cat detection
 - Canvas overlay for visualization
 - Simple color analysis on bounding-box crops for whiteness score
 - Heuristics for "front of view" (bounding-box size + vertical position)
 
+## Random cat images
+
+The app includes a "Random cat image" button that pulls from [CATAAS](https://cataas.com/) (Cat as a Service). No API key required.
+
+- JSON: `https://cataas.com/cat?json=true`
+- Direct: `https://cataas.com/cat`
+
+Alternative: [The Cat API](https://thecatapi.com/) (`https://api.thecatapi.com/v1/images/search`) works without a key for basic random images.
+
+## Run locally
+
+```bash
+git clone https://github.com/ford442/cat_formation.git
+cd cat_formation
+npm install
+npm run dev
+```
+
 ## Status
 
-Empty starter — ready for the first prototype.
+Starter prototype with detection, whiteness scoring, ranking comparison, and random image loading. Ready for iteration on scoring heuristics and pose/front-region analysis.
