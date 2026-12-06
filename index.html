@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Cat Formation</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <div id="app">
+      <h1>Cat Formation Tester</h1>
+      <p class="theory">
+        Theory: the cat with the most white on the front (neck/face/chest/front legs)
+        should be closest to the viewer, then the next-whitest, etc.
+      </p>
+
+      <div class="controls">
+        <label class="file-label">
+          Upload photo
+          <input type="file" id="fileInput" accept="image/*" />
+        </label>
+        <button id="randomBtn" type="button">Random cat image</button>
+        <button id="analyzeBtn" type="button" disabled>Analyze</button>
+      </div>
+
+      <div class="stage">
+        <canvas id="canvas"></canvas>
+      </div>
+
+      <div id="results"></div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
