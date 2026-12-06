@@ -38,4 +38,4 @@ npm run dev
 
 ## Status
 
-Starter prototype with detection, whiteness scoring, ranking comparison, and random image loading. Ready for iteration on scoring heuristics and pose/front-region analysis.
+Whiteness scoring lives in `src/whiteness.ts` (pure, unit-tested with `npm test`): inset, top/middle/bottom row weights, centre bias, and a left/right brightness-gradient guess of the front-facing side — all configurable from the "Scoring settings" panel. The overlay shows the sampled region (dashed) and guessed front side (blue edge). Next: real pose/landmark models.
