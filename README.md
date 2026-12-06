@@ -36,6 +36,33 @@ npm install
 npm run dev
 ```
 
+## Front-whiteness sampling
+
+`computeWhiteness` in `src/whiteness.ts` is a pure function accepting an RGBA
+crop (`data`, `width`, `height`) and optional settings. coco-ssd boxes are clipped
+to the canvas before scoring; the overlay still displays each cat's score.
+
+Configure `whitenessOptions` in `src/main.ts`:
+
+- `inset`: fraction removed from each edge, default `0.1` (range `[0, 0.5)`).
+- `regionWeights`: upper/middle/lower third weights, default `[1, 1.5, 1]`.
+  For lower-middle camera views, increase the lower weight; for face/neck views,
+  increase the upper weight.
+- `centerWeight`: horizontal middle-third weight, default `2`.
+- `gradientStrength`: bounded left/right bias toward the lighter, less-colored
+  side, default `0.5` (range `[0, 1]`; `0` disables it).
+- `uprightLowerWeight`: lower-half multiplier for crops taller than 1.2 times
+  their width, default `1.5`; use `1` to disable the sitting-cat heuristic.
+
+Weights must be finite and nonnegative. Transparent pixels are weighted by
+opacity; empty or zero-weight crops score `0`. The score retains the original
+40% lightness / 60% near-white blend, now using weighted pixels. Setting inset
+to `0`, all region weights and multipliers to `1`, and gradient strength to `0`
+reproduces whole-crop scoring for opaque images.
+
+These are approximate front-region hints, not pose estimation: bright background
+or a white flank can still influence the result.
+
 ## Status
 
 Starter prototype with detection, whiteness scoring, ranking comparison, and random image loading. Ready for iteration on scoring heuristics and pose/front-region analysis.

@@ -1,5 +1,8 @@
 import * as cocoSsd from '@tensorflow-models/coco-ssd';
 import '@tensorflow/tfjs';
+import { computeWhiteness, type WhitenessOptions } from './whiteness';
+
+const whitenessOptions: WhitenessOptions = {};
 
 type DetectedCat = {
   box: [number, number, number, number]; // x, y, w, h
@@ -74,29 +77,6 @@ randomBtn.addEventListener('click', async () => {
   }
 });
 
-function computeWhiteness(imageData: ImageData): number {
-  const data = imageData.data;
-  let whitePixels = 0;
-  let totalLightness = 0;
-  const pixelCount = data.length / 4;
-
-  for (let i = 0; i < data.length; i += 4) {
-    const r = data[i];
-    const g = data[i + 1];
-    const b = data[i + 2];
-    // Simple lightness (approx perceptual)
-    const lightness = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-    totalLightness += lightness;
-    // Near-white threshold
-    if (r > 200 && g > 200 && b > 200) whitePixels++;
-  }
-
-  const avgLightness = totalLightness / pixelCount;
-  const whiteRatio = whitePixels / pixelCount;
-  // Combine: more weight on white ratio for "front white" signal
-  return avgLightness * 0.4 + whiteRatio * 0.6;
-}
-
 async function analyze() {
   if (!model || !currentImage) {
     resultsEl.textContent = 'Load an image first.';
@@ -104,6 +84,7 @@ async function analyze() {
   }
 
   resultsEl.textContent = 'Detecting cats…';
+  ctx.drawImage(currentImage, 0, 0, canvas.width, canvas.height);
   const predictions = await model.detect(canvas);
 
   const cats: DetectedCat[] = [];
@@ -112,15 +93,14 @@ async function analyze() {
     if (pred.class !== 'cat' || pred.score < 0.4) continue;
 
     const [x, y, w, h] = pred.bbox;
-    // Sample a slightly inset region to reduce background
-    const inset = 0.1;
-    const sx = Math.max(0, Math.floor(x + w * inset));
-    const sy = Math.max(0, Math.floor(y + h * inset));
-    const sw = Math.max(1, Math.floor(w * (1 - 2 * inset)));
-    const sh = Math.max(1, Math.floor(h * (1 - 2 * inset)));
+    const sx = Math.max(0, Math.floor(x));
+    const sy = Math.max(0, Math.floor(y));
+    const sw = Math.min(canvas.width, Math.ceil(x + w)) - sx;
+    const sh = Math.min(canvas.height, Math.ceil(y + h)) - sy;
+    if (sw <= 0 || sh <= 0) continue;
 
     const imageData = ctx.getImageData(sx, sy, sw, sh);
-    const whiteness = computeWhiteness(imageData);
+    const whiteness = computeWhiteness(imageData, whitenessOptions);
     const area = w * h;
     const bottomY = y + h;
 
