@@ -91,3 +91,20 @@ cd /tmp && python tools/keypoints/dlc/export_onnx.py s dl-dlc/rtmpose_s.pt dlc_s
 ```
 
 Those weights are licensed for academic, non-commercial use only (see the doc's Licensing section).
+
+## TFLite / TF.js conversion (optional)
+
+The comparison in the doc used these commands (Python 3.11, TensorFlow 2.19; the browser harness for LiteRT.js and TF.js
+is not included, it is a few dozen lines around `loadAndCompile` / `loadGraphModel` timing `model.run`):
+
+```bash
+# opset-13 ONNX from quantize.py (or the original) -> SavedModel + float32/float16 .tflite, NHWC input
+pip install tensorflow==2.19.0 onnx2tf onnx onnxruntime onnx_graphsurgeon sng4onnx onnxsim ai-edge-litert tf_keras
+onnx2tf -i rtmpose-m_ap10k_opset13.onnx -o saved_fp32 -ois input:1,3,256,256
+# TF.js graph model (separate venv; needs protobuf==6.31.1 and setuptools<81)
+tensorflowjs_converter --input_format=tf_saved_model --output_format=tfjs_graph_model \
+  --signature_name=serving_default --saved_model_tags=serve --weight_shard_size_bytes=100000000 saved_fp32 tfjs_fp32
+```
+
+A prebuilt fp16 `.tflite` is on Hugging Face as `litert-community/RTMPose-Animal-AP10K-LiteRT`.
+

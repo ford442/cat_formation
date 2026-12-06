@@ -39,7 +39,7 @@ front-region whiteness predicts depth order — nothing here has ground truth fo
 | --- | --- |
 | **RTMPose-m, AP-10K** (OpenMMLab ONNX → int8 → onnxruntime-web WASM) | **Chosen.** Ships as a ready ONNX file, 17 points, permissive-looking code licence, runs in the browser today. |
 | SuperAnimal-Quadruped (DeepLabCut) | Exports to ONNX and runs in onnxruntime-web, so it is *feasible*. Not chosen: academic/non-commercial licence, not more accurate on cats where the label sets overlap, and its extra points (throat, back, belly) are noisy on cats in my eyeball check. See below. |
-| RTMPose via TFLite / LiteRT.js / TF.js | **Not assessed in this revision.** The TFLite/LiteRT.js/TF.js comparison was still running when this was committed; it is added in a follow-up. |
+| RTMPose via TFLite / LiteRT.js / TF.js | Works, and gives the same accuracy, but is not better for this app. A prebuilt fp16 `.tflite` of this same model exists, and converting the ONNX to TFLite or TF.js also works. On one thread LiteRT.js fp16 is only as fast as the shipped int8 ORT-web model for twice the model download, and int8 TFLite gave wrong output in LiteRT.js 2.6.0. See below. |
 | MoveNet, PoseNet, BlazePose (TF.js) | Human-only models, dismissed as the issue says. Not tested. |
 
 ### RTMPose-m (AP-10K), the one used
@@ -102,6 +102,69 @@ Investigated by exporting it myself, in a separate experiment from the evaluatio
 heuristic lacks. But the licence (below) rules it out for anything commercial, and I have no evidence its extra points
 are good enough on cats to beat the heuristic. If that licence is acceptable, rtmpose_s fp32 (24 MB) is the place to
 start, and it would need its own evaluation on cats with extra-point labels.
+
+### TFLite / LiteRT.js / TF.js (same model, other runtimes)
+
+The issue suggested these routes, so the same RTMPose-m was tried through each. A delegate agent did the conversions
+and browser runs in a scratch directory; I re-checked its headline numbers against its raw result files (PCK JSON,
+per-run latency JSONL) and the Hugging Face API, but did **not** re-run the conversions myself. Same 42 held-out
+cats, same boxes, same evaluation script (`eval_ap10k.py` with a TFLite model class swapped in); browser runs are
+headless Chromium on the same kind of 4-core VM as the benchmark below, one crop, median of 30, timing the model run
+plus reading both outputs (crop and decode excluded, as in my ORT-web `inferMs`).
+
+- **A prebuilt LiteRT export exists:** [`litert-community/RTMPose-Animal-AP10K-LiteRT`](https://huggingface.co/litert-community/RTMPose-Animal-AP10K-LiteRT)
+  (Hugging Face metadata: `apache-2.0`, last modified 2026-09-08). One file, `rtm_animal_fp16.tflite`, 27.5 MB. It is the
+  same RTMPose-m AP-10K: input `[1,3,256,256]` NCHW with the same mean/std, outputs `[1,17,512]` ×2 (x then y), so
+  `src/keypoints.ts` would work as is. The card's own claims (≈5 ms on phone GPUs, 6.2 ms on an M4 Max in a browser with
+  WebGPU) were **not** reproduced here. The Apache-2.0 tag is on the converted repo; it does not change the upstream
+  question about the weights' training data (see Licensing).
+- **Converting the ONNX yourself works:** onnx2tf 1.29.24 on TensorFlow 2.19 (run under Python 3.11: TF 2.19 had no 3.13 wheel),
+  `onnx2tf -i rtmpose-m_ap10k_opset13.onnx -o saved_fp32 -ois input:1,3,256,256`, about 2 minutes, gives fp32 (54.5 MB)
+  and fp16 (27.3 MB) `.tflite`. The converted input is **NHWC** `[1,256,256,3]`. One snag: onnx2tf tries to fetch sample
+  data from a GitHub release URL that returned 404 from this sandbox; a locally generated file of the same name
+  worked around it.
+- **TF.js graph model also works:** `tensorflowjs_converter` from that SavedModel, 53 MB (27 MB with fp16 weights), no
+  unsupported ops. It needed `protobuf==6.31.1` and `setuptools<81` before the converter would even import, the outputs
+  come back swapped (`Identity_1` is `simcc_x`), and with the default 4 MB shards `loadGraphModel` hung on a plain
+  HTTP/1.1 test server (browser connection limit; one shard fixed it, real hosting may not hit it).
+- **Accuracy is the same** (42 cats, PCK@0.10, ground-truth boxes, no flip): ORT fp32 0.8675 (the agent's re-run; my
+  0.870 above differs by one keypoint, probably OpenCV version), onnx2tf fp32 0.8675, onnx2tf fp16 0.8675, prebuilt
+  fp16 0.8675. SimCC outputs differ from ORT by 1.6e-5 (fp32) and 2–4e-3 (fp16, 97–98% of keypoints identical, max
+  0.5 px in the browser). TF.js fp32 also matches (1.4e-5).
+
+| Runtime and model | Model size | 1 thread (page not isolated) | 4 threads (COOP/COEP) |
+| --- | --- | --- | --- |
+| ORT-web int8 (**what the app ships**) | 14.0 MB | **173 ms** | **61 ms** |
+| ORT-web fp32 | 54.5 MB | 244 ms | 97 ms |
+| LiteRT.js fp32 (onnx2tf) | 54.5 MB | 188 ms | 60 ms |
+| LiteRT.js fp16 (onnx2tf) | 27.3 MB | 171 ms | 81 ms |
+| LiteRT.js fp16 (prebuilt) | 27.5 MB | 177 ms | 68 ms |
+| TF.js (wasm backend) fp32 | 53 MB | 243 ms | 166 ms |
+| TF.js (wasm backend), fp16 weights | 27 MB | 236 ms | not measured |
+
+The ORT-web rows come from my harness and the others from the delegate's, on the same machine class but not
+interleaved, so treat differences under ~15% (e.g. 171 vs 173 ms) as ties.
+
+What this shows:
+
+- **LiteRT.js is competitive, not better.** Single-threaded, fp16 LiteRT.js ties the shipped int8 ORT-web model but
+  downloads twice the model (27 MB vs 14 MB; runtime 11.1 MB wasm, 3.1 MB gzipped, vs ORT-web's 14.8 MB, 3.8 MB
+  gzipped). With four threads fp32 LiteRT.js (60 ms) ties ORT-web int8 (61 ms) without quantising. Either way threads
+  need cross-origin isolation, which this app can't have while it loads CDN models (`threads: true` on a non-isolated
+  page throws `SharedArrayBuffer is not defined`).
+- **int8 TFLite is unusable in LiteRT.js 2.6.0.** In the Python interpreter the int8 files score PCK 0.870
+  (dynamic-range) and 0.834 (full-integer, float I/O). In the browser the dynamic-range model matched ORT on only 30% of
+  keypoints (max error 128 px) and hung with four threads; the full-integer model's output was garbage (mean error
+  72 px). The cause was not investigated. That removes the 14 MB option.
+- **WebGPU is unproven.** On the software adapter both LiteRT.js models run without an error and return all zeros
+  (`Texture size (6 x 9408) exceeded maximum texture size (8192…)`). That is probably the software adapter's limit
+  (real GPUs commonly allow 16384, which would fit the card's M4 Max result) but I could not check. The silent
+  failure matters: an app using it would need a sanity check on the outputs.
+- **TF.js is the slowest** and has the most conversion friction; its only attraction is that coco-ssd already pulls TF.js in.
+
+**Decision:** keep onnxruntime-web with the int8 model. It is the smallest download that works on a non-isolated page at
+the best single-thread speed. Revisit LiteRT.js (the prebuilt fp16 file is a drop-in) if the app gains COOP/COEP
+headers, or if a real-GPU WebGPU test shows a clear win.
 
 ## How the winner was evaluated
 
