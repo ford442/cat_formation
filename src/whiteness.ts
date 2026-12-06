@@ -199,6 +199,52 @@ export function computeWhiteness(
   return { score, avgLightness, whiteRatio, frontSide, gradient };
 }
 
+export type MaskedWhitenessResult = {
+  score: number;
+  avgLightness: number;
+  whiteRatio: number;
+  /** Pixels that were inside the mask. */
+  pixels: number;
+};
+
+/**
+ * Score only the pixels where `mask` is non-zero (e.g. the landmark-derived
+ * head/neck polygon). The mask is the region, so the box heuristics (row
+ * bands, centre bias, front-side guess) are deliberately not applied; the
+ * lightness / near-white mix and threshold are the same as `computeWhiteness`.
+ * `mask` is `crop.width × crop.height`, row-major.
+ */
+export function computeMaskedWhiteness(
+  crop: ImageDataLike,
+  mask: ArrayLike<number>,
+  config: Partial<WhitenessConfig> = {},
+): MaskedWhitenessResult {
+  const cfg = resolveConfig(config);
+  const { data, width, height } = crop;
+  let n = 0;
+  let light = 0;
+  let white = 0;
+  for (let p = 0; p < width * height; p++) {
+    if (!mask[p]) continue;
+    const i = p * 4;
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
+    light += (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+    if (r > cfg.whiteThreshold && g > cfg.whiteThreshold && b > cfg.whiteThreshold) white++;
+    n++;
+  }
+  if (n === 0) return { score: 0, avgLightness: 0, whiteRatio: 0, pixels: 0 };
+  const avgLightness = light / n;
+  const whiteRatio = white / n;
+  return {
+    score: avgLightness * cfg.lightnessMix + whiteRatio * cfg.whiteRatioMix,
+    avgLightness,
+    whiteRatio,
+    pixels: n,
+  };
+}
+
 function clamp(v: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, v));
 }

@@ -1,6 +1,20 @@
 import * as cocoSsd from '@tensorflow-models/coco-ssd';
 import '@tensorflow/tfjs';
 import {
+  assessLandmarks,
+  headNeckPolygon,
+  rasterizePolygon,
+  type CatLandmarks,
+  type Point,
+} from './headRegion';
+import {
+  detectCatLandmarks,
+  loadCatFaceModels,
+  type CatFaceModels,
+  type Precision,
+} from './catLandmarks';
+import {
+  computeMaskedWhiteness,
   computeSampleRegion,
   computeWhiteness,
   DEFAULT_CONFIG,
@@ -9,10 +23,22 @@ import {
   type WhitenessConfig,
 } from './whiteness';
 
+/** How a cat's whiteness was measured. */
+type Method = 'landmarks' | 'box';
+
 type DetectedCat = {
   box: [number, number, number, number]; // x, y, w, h
   score: number;
   whiteness: number;
+  method: Method;
+  /** Why we fell back to the box method (only when method === 'box' and landmarks were attempted). */
+  fallbackReason?: string;
+  /** Landmarks we found but did not trust (drawn hollow red), when falling back. */
+  rejected?: CatLandmarks;
+  /** Face landmarks and head/neck polygon, when method === 'landmarks'. */
+  landmarks?: CatLandmarks;
+  headPolygon?: Point[];
+  confidence?: number;
   region: Rect; // sampled pixels, for the overlay
   frontSide: FrontSide;
   area: number;
@@ -33,6 +59,7 @@ const cfgMid = document.getElementById('cfgMid') as HTMLInputElement;
 const cfgBot = document.getElementById('cfgBot') as HTMLInputElement;
 const cfgCenter = document.getElementById('cfgCenter') as HTMLInputElement;
 const cfgFront = document.getElementById('cfgFront') as HTMLInputElement;
+const cfgLandmarks = document.getElementById('cfgLandmarks') as HTMLInputElement;
 
 // Initialise the settings inputs from the defaults, and read them back on analyze.
 cfgInset.value = String(Math.round(DEFAULT_CONFIG.inset * 100));
@@ -58,12 +85,39 @@ function readConfig(): Partial<WhitenessConfig> {
 }
 
 let model: cocoSsd.ObjectDetection | null = null;
+let faceModels: CatFaceModels | null = null;
 let currentImage: HTMLImageElement | null = null;
 
+// The visible canvas gets overlays drawn on it, so detection and pixel
+// sampling read from this untouched copy of the image instead.
+const srcCanvas = document.createElement('canvas');
+const srcCtx = srcCanvas.getContext('2d', { willReadFrequently: true })!;
+
+/** `?precision=uint8|uint16|f32` picks the speed/accuracy variant of the face models. */
+function requestedPrecision(): Precision {
+  const p = new URLSearchParams(location.search).get('precision');
+  return p === 'uint16' || p === 'f32' ? p : 'uint8';
+}
+
 async function loadModel() {
-  resultsEl.textContent = 'Loading model…';
-  model = await cocoSsd.load();
-  resultsEl.textContent = 'Model ready. Upload a photo or get a random cat image.';
+  resultsEl.textContent = 'Loading models…';
+  // The face models are an optional refinement: if they fail to load we keep
+  // working with the bounding-box method.
+  const [coco, face] = await Promise.all([
+    cocoSsd.load(),
+    loadCatFaceModels(requestedPrecision()).catch((err) => {
+      console.error('Cat face models failed to load', err);
+      return null;
+    }),
+  ]);
+  model = coco;
+  faceModels = face;
+  cfgLandmarks.disabled = !face;
+  if (!face) cfgLandmarks.checked = false;
+  resultsEl.textContent =
+    'Models ready' +
+    (face ? '' : ' (face landmarks unavailable — using bounding boxes)') +
+    '. Upload a photo or get a random cat image.';
   analyzeBtn.disabled = false;
 }
 
@@ -71,8 +125,9 @@ function setImage(img: HTMLImageElement) {
   currentImage = img;
   const maxW = 1000;
   const scale = Math.min(1, maxW / img.width);
-  canvas.width = Math.round(img.width * scale);
-  canvas.height = Math.round(img.height * scale);
+  canvas.width = srcCanvas.width = Math.round(img.width * scale);
+  canvas.height = srcCanvas.height = Math.round(img.height * scale);
+  srcCtx.drawImage(img, 0, 0, canvas.width, canvas.height);
   ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
   resultsEl.textContent = 'Image loaded. Click Analyze.';
 }
@@ -121,7 +176,7 @@ async function analyze() {
   }
 
   resultsEl.textContent = 'Detecting cats…';
-  const predictions = await model.detect(canvas);
+  const predictions = await model.detect(srcCanvas);
 
   const cats: DetectedCat[] = [];
   const config = readConfig();
@@ -130,19 +185,16 @@ async function analyze() {
     if (pred.class !== 'cat' || pred.score < 0.4) continue;
 
     const [, y, w, h] = pred.bbox;
-    // Sample a (configurable) inset region, clamped to the canvas
-    const region = computeSampleRegion(pred.bbox, canvas.width, canvas.height, config);
-    const imageData = ctx.getImageData(region.x, region.y, region.w, region.h);
-    const { score: whiteness, frontSide } = computeWhiteness(imageData, config);
+    const measured =
+      (cfgLandmarks.checked && faceModels ? await measureWithLandmarks(faceModels, pred.bbox, config) : null) ??
+      measureWithBox(pred.bbox, config);
     const area = w * h;
     const bottomY = y + h;
 
     cats.push({
       box: pred.bbox,
       score: pred.score,
-      whiteness,
-      region,
-      frontSide,
+      ...measured,
       area,
       bottomY,
       closeness: 0, // filled below
@@ -150,7 +202,9 @@ async function analyze() {
   }
 
   if (cats.length < 2) {
-    resultsEl.innerHTML = `Found ${cats.length} cat(s). Need at least 2 to test the formation theory.`;
+    resultsEl.innerHTML = `Found ${cats.length} cat(s). Need at least 2 to test the formation theory.${
+      cats.length ? '<br>' + methodSummary(cats) : ''
+    }`;
     drawBoxes(cats);
     return;
   }
@@ -184,8 +238,97 @@ async function analyze() {
     <strong class="${verdict}">${label}</strong> (${(agreement * 100).toFixed(0)}% rank agreement)<br>
     Detected ${cats.length} cats.<br>
     <small>Whiteness order (front→back): ${byWhiteness.map((c, i) => `#${i + 1} ${(c.whiteness * 100).toFixed(0)}%`).join(', ')}</small><br>
-    <small>Closeness order: ${byCloseness.map((_, i) => `#${i + 1}`).join(', ')}</small>
+    <small>Closeness order: ${byCloseness.map((_, i) => `#${i + 1}`).join(', ')}</small><br>
+    ${methodSummary(cats)}
   `;
+}
+
+type Measurement = Pick<
+  DetectedCat,
+  'whiteness' | 'method' | 'fallbackReason' | 'rejected' | 'landmarks' | 'headPolygon' | 'confidence' | 'region' | 'frontSide'
+>;
+
+/** Original method: score the (inset, weighted) cat bounding box. */
+function measureWithBox(
+  bbox: DetectedCat['box'],
+  config: Partial<WhitenessConfig>,
+  fallbackReason?: string,
+  rejected?: CatLandmarks,
+): Measurement {
+  const region = computeSampleRegion(bbox, srcCanvas.width, srcCanvas.height, config);
+  const imageData = srcCtx.getImageData(region.x, region.y, region.w, region.h);
+  const { score, frontSide } = computeWhiteness(imageData, config);
+  return { whiteness: score, method: 'box', fallbackReason, rejected, region, frontSide };
+}
+
+/**
+ * Score only the head/neck polygon derived from face landmarks. Returns null
+ * (so the caller falls back to the box method) if landmarks can't be found or
+ * aren't trustworthy; the reason is attached to the fallback result.
+ */
+async function measureWithLandmarks(
+  models: CatFaceModels,
+  bbox: DetectedCat['box'],
+  config: Partial<WhitenessConfig>,
+): Promise<Measurement | null> {
+  let rejected: CatLandmarks | undefined;
+  const fallback = (reason: string) => measureWithBox(bbox, config, reason, rejected);
+  let detection;
+  try {
+    detection = await detectCatLandmarks(models, srcCanvas, bbox);
+  } catch (err) {
+    console.error('Landmark detection failed', err);
+    return fallback('landmark model error');
+  }
+  if (!detection) return fallback('no face found');
+
+  const { landmarks, disagreement } = detection;
+  rejected = landmarks;
+  const assessment = assessLandmarks(landmarks, bbox, disagreement);
+  if (import.meta.env.DEV) console.debug('landmarks', JSON.stringify(assessment));
+  if (!assessment.ok) return fallback(assessment.reason ?? 'low confidence');
+
+  const poly = headNeckPolygon(landmarks);
+  if (!poly) return fallback('degenerate landmarks');
+  // Only count pixels that are inside both the polygon and the cat's own box.
+  const [bx, by, bw, bh] = bbox;
+  const clipX = Math.max(0, bx);
+  const clipY = Math.max(0, by);
+  const clip = {
+    x: clipX,
+    y: clipY,
+    w: Math.min(srcCanvas.width, bx + bw) - clipX,
+    h: Math.min(srcCanvas.height, by + bh) - clipY,
+  };
+  const { rect, mask, count } = rasterizePolygon(poly, clip);
+  if (count < MIN_REGION_PIXELS) return fallback('head/neck region too small');
+
+  const imageData = srcCtx.getImageData(rect.x, rect.y, rect.w, rect.h);
+  const { score } = computeMaskedWhiteness(imageData, mask, config);
+  return {
+    whiteness: score,
+    method: 'landmarks',
+    landmarks,
+    headPolygon: poly,
+    confidence: assessment.confidence,
+    region: rect,
+    frontSide: 'none',
+  };
+}
+
+const MIN_REGION_PIXELS = 150;
+
+function methodSummary(cats: DetectedCat[]): string {
+  const parts = cats.map((c, i) => {
+    if (c.method === 'landmarks') {
+      return `cat ${i + 1}: head/neck (conf ${((c.confidence ?? 0) * 100).toFixed(0)}%)`;
+    }
+    return `cat ${i + 1}: box${c.fallbackReason ? ` (${c.fallbackReason})` : ''}`;
+  });
+  const mixed = new Set(cats.map((c) => c.method)).size > 1;
+  return `<small>Method — ${parts.join('; ')}${
+    mixed ? '. <em>Mixed methods: scores are not directly comparable.</em>' : ''
+  }</small>`;
 }
 
 function drawBoxes(cats: DetectedCat[], ordered?: DetectedCat[]) {
@@ -199,14 +342,20 @@ function drawBoxes(cats: DetectedCat[], ordered?: DetectedCat[]) {
     ctx.lineWidth = 3;
     ctx.strokeRect(x, y, w, h);
 
-    // Sampled region (dashed) + guessed front side (solid edge on that side)
+    if (cat.method === 'landmarks' && cat.headPolygon && cat.landmarks) {
+      drawHeadRegion(cat.headPolygon, cat.landmarks);
+    }
+    if (cat.rejected) drawRejected(cat.rejected);
+    // Box method: sampled region (dashed) + guessed front side (solid edge on that side)
     const r = cat.region;
-    ctx.save();
-    ctx.setLineDash([6, 4]);
-    ctx.lineWidth = 1.5;
-    ctx.strokeStyle = 'rgba(255,255,255,0.85)';
-    ctx.strokeRect(r.x, r.y, r.w, r.h);
-    ctx.restore();
+    if (cat.method === 'box') {
+      ctx.save();
+      ctx.setLineDash([6, 4]);
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+      ctx.strokeRect(r.x, r.y, r.w, r.h);
+      ctx.restore();
+    }
     if (cat.frontSide !== 'none') {
       const fx = cat.frontSide === 'left' ? r.x : r.x + r.w;
       ctx.strokeStyle = '#5dade2';
@@ -224,8 +373,46 @@ function drawBoxes(cats: DetectedCat[], ordered?: DetectedCat[]) {
     ctx.fillStyle = '#fff';
     ctx.font = '14px system-ui';
     const arrow = cat.frontSide === 'left' ? ' ◀' : cat.frontSide === 'right' ? ' ▶' : '';
-    ctx.fillText(`#${rank} w:${(cat.whiteness * 100).toFixed(0)}${arrow}`, x + 4, y - 6);
+    ctx.fillText(`#${rank} w:${(cat.whiteness * 100).toFixed(0)}${arrow} ${cat.method === 'landmarks' ? '◉' : '▭'}`, x + 4, y - 6);
   });
+}
+
+/** Hollow red dots: landmarks the model produced but we didn't trust. */
+function drawRejected(lm: CatLandmarks) {
+  ctx.save();
+  ctx.strokeStyle = 'rgba(231,76,60,0.9)';
+  ctx.lineWidth = 2;
+  for (const p of lm) {
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 4, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+const LANDMARK_COLORS = ['#58d68d', '#58d68d', '#ec7063', '#af7ac5', '#af7ac5', '#af7ac5', '#af7ac5', '#af7ac5', '#af7ac5'];
+
+/** Translucent head/neck polygon plus the nine landmark points (eyes green, mouth red, ears purple). */
+function drawHeadRegion(poly: Point[], lm: CatLandmarks) {
+  ctx.save();
+  ctx.beginPath();
+  poly.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(93,173,226,0.28)';
+  ctx.fill();
+  ctx.strokeStyle = '#5dade2';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  lm.forEach((p, i) => {
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 4, 0, Math.PI * 2);
+    ctx.fillStyle = LANDMARK_COLORS[i];
+    ctx.fill();
+    ctx.strokeStyle = '#000';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  });
+  ctx.restore();
 }
 
 analyzeBtn.addEventListener('click', analyze);

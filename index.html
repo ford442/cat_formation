@@ -33,7 +33,15 @@
           <label>Centre bias (0–1) <input id="cfgCenter" type="number" min="0" max="1" step="0.1" /></label>
           <label>Front-side boost <input id="cfgFront" type="number" min="0" step="0.1" /></label>
         </div>
-        <small>Dashed box = sampled region; blue edge = guessed front side (brighter half).</small>
+        <label class="check">
+          <input id="cfgLandmarks" type="checkbox" checked />
+          Use face landmarks (head/neck region) — falls back to the box when landmarks fail
+        </label>
+        <small>
+          Landmark mode: blue polygon = scored head/neck region, dots = eyes (green), mouth (red), ears (purple).
+          Box mode: dashed box = sampled region; blue edge = guessed front side (brighter half). The
+          settings above apply to box mode; the landmark region ignores them except the white threshold.
+        </small>
       </details>
 
       <div class="stage">
