@@ -1,10 +1,20 @@
 import * as cocoSsd from '@tensorflow-models/coco-ssd';
 import '@tensorflow/tfjs';
+import {
+  computeSampleRegion,
+  computeWhiteness,
+  DEFAULT_CONFIG,
+  type FrontSide,
+  type Rect,
+  type WhitenessConfig,
+} from './whiteness';
 
 type DetectedCat = {
   box: [number, number, number, number]; // x, y, w, h
   score: number;
   whiteness: number;
+  region: Rect; // sampled pixels, for the overlay
+  frontSide: FrontSide;
   area: number;
   bottomY: number;
   closeness: number;
@@ -16,6 +26,36 @@ const fileInput = document.getElementById('fileInput') as HTMLInputElement;
 const randomBtn = document.getElementById('randomBtn') as HTMLButtonElement;
 const analyzeBtn = document.getElementById('analyzeBtn') as HTMLButtonElement;
 const resultsEl = document.getElementById('results') as HTMLDivElement;
+
+const cfgInset = document.getElementById('cfgInset') as HTMLInputElement;
+const cfgTop = document.getElementById('cfgTop') as HTMLInputElement;
+const cfgMid = document.getElementById('cfgMid') as HTMLInputElement;
+const cfgBot = document.getElementById('cfgBot') as HTMLInputElement;
+const cfgCenter = document.getElementById('cfgCenter') as HTMLInputElement;
+const cfgFront = document.getElementById('cfgFront') as HTMLInputElement;
+
+// Initialise the settings inputs from the defaults, and read them back on analyze.
+cfgInset.value = String(Math.round(DEFAULT_CONFIG.inset * 100));
+[cfgTop.value, cfgMid.value, cfgBot.value] = DEFAULT_CONFIG.rowWeights.map(String);
+cfgCenter.value = String(DEFAULT_CONFIG.centerBias);
+cfgFront.value = String(DEFAULT_CONFIG.frontSideBoost);
+
+function readConfig(): Partial<WhitenessConfig> {
+  const num = (el: HTMLInputElement, fallback: number) => {
+    const v = parseFloat(el.value);
+    return Number.isFinite(v) ? v : fallback;
+  };
+  return {
+    inset: num(cfgInset, DEFAULT_CONFIG.inset * 100) / 100,
+    rowWeights: [
+      num(cfgTop, DEFAULT_CONFIG.rowWeights[0]),
+      num(cfgMid, DEFAULT_CONFIG.rowWeights[1]),
+      num(cfgBot, DEFAULT_CONFIG.rowWeights[2]),
+    ],
+    centerBias: num(cfgCenter, DEFAULT_CONFIG.centerBias),
+    frontSideBoost: num(cfgFront, DEFAULT_CONFIG.frontSideBoost),
+  };
+}
 
 let model: cocoSsd.ObjectDetection | null = null;
 let currentImage: HTMLImageElement | null = null;
@@ -74,29 +114,6 @@ randomBtn.addEventListener('click', async () => {
   }
 });
 
-function computeWhiteness(imageData: ImageData): number {
-  const data = imageData.data;
-  let whitePixels = 0;
-  let totalLightness = 0;
-  const pixelCount = data.length / 4;
-
-  for (let i = 0; i < data.length; i += 4) {
-    const r = data[i];
-    const g = data[i + 1];
-    const b = data[i + 2];
-    // Simple lightness (approx perceptual)
-    const lightness = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-    totalLightness += lightness;
-    // Near-white threshold
-    if (r > 200 && g > 200 && b > 200) whitePixels++;
-  }
-
-  const avgLightness = totalLightness / pixelCount;
-  const whiteRatio = whitePixels / pixelCount;
-  // Combine: more weight on white ratio for "front white" signal
-  return avgLightness * 0.4 + whiteRatio * 0.6;
-}
-
 async function analyze() {
   if (!model || !currentImage) {
     resultsEl.textContent = 'Load an image first.';
@@ -107,20 +124,16 @@ async function analyze() {
   const predictions = await model.detect(canvas);
 
   const cats: DetectedCat[] = [];
+  const config = readConfig();
 
   for (const pred of predictions) {
     if (pred.class !== 'cat' || pred.score < 0.4) continue;
 
-    const [x, y, w, h] = pred.bbox;
-    // Sample a slightly inset region to reduce background
-    const inset = 0.1;
-    const sx = Math.max(0, Math.floor(x + w * inset));
-    const sy = Math.max(0, Math.floor(y + h * inset));
-    const sw = Math.max(1, Math.floor(w * (1 - 2 * inset)));
-    const sh = Math.max(1, Math.floor(h * (1 - 2 * inset)));
-
-    const imageData = ctx.getImageData(sx, sy, sw, sh);
-    const whiteness = computeWhiteness(imageData);
+    const [, y, w, h] = pred.bbox;
+    // Sample a (configurable) inset region, clamped to the canvas
+    const region = computeSampleRegion(pred.bbox, canvas.width, canvas.height, config);
+    const imageData = ctx.getImageData(region.x, region.y, region.w, region.h);
+    const { score: whiteness, frontSide } = computeWhiteness(imageData, config);
     const area = w * h;
     const bottomY = y + h;
 
@@ -128,6 +141,8 @@ async function analyze() {
       box: pred.bbox,
       score: pred.score,
       whiteness,
+      region,
+      frontSide,
       area,
       bottomY,
       closeness: 0, // filled below
@@ -169,7 +184,7 @@ async function analyze() {
     <strong class="${verdict}">${label}</strong> (${(agreement * 100).toFixed(0)}% rank agreement)<br>
     Detected ${cats.length} cats.<br>
     <small>Whiteness order (front→back): ${byWhiteness.map((c, i) => `#${i + 1} ${(c.whiteness * 100).toFixed(0)}%`).join(', ')}</small><br>
-    <small>Closeness order: ${byCloseness.map((c, i) => `#${i + 1}`).join(', ')}</small>
+    <small>Closeness order: ${byCloseness.map((_, i) => `#${i + 1}`).join(', ')}</small>
   `;
 }
 
@@ -184,11 +199,32 @@ function drawBoxes(cats: DetectedCat[], ordered?: DetectedCat[]) {
     ctx.lineWidth = 3;
     ctx.strokeRect(x, y, w, h);
 
+    // Sampled region (dashed) + guessed front side (solid edge on that side)
+    const r = cat.region;
+    ctx.save();
+    ctx.setLineDash([6, 4]);
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+    ctx.strokeRect(r.x, r.y, r.w, r.h);
+    ctx.restore();
+    if (cat.frontSide !== 'none') {
+      const fx = cat.frontSide === 'left' ? r.x : r.x + r.w;
+      ctx.strokeStyle = '#5dade2';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(fx, r.y);
+      ctx.lineTo(fx, r.y + r.h);
+      ctx.stroke();
+    }
+    ctx.strokeStyle = rank === 1 ? '#7dcea0' : '#f4d03f';
+    ctx.lineWidth = 3;
+
     ctx.fillStyle = 'rgba(0,0,0,0.6)';
-    ctx.fillRect(x, y - 22, 120, 20);
+    ctx.fillRect(x, y - 22, 150, 20);
     ctx.fillStyle = '#fff';
     ctx.font = '14px system-ui';
-    ctx.fillText(`#${rank} w:${(cat.whiteness * 100).toFixed(0)}`, x + 4, y - 6);
+    const arrow = cat.frontSide === 'left' ? ' ◀' : cat.frontSide === 'right' ? ' ▶' : '';
+    ctx.fillText(`#${rank} w:${(cat.whiteness * 100).toFixed(0)}${arrow}`, x + 4, y - 6);
   });
 }
 

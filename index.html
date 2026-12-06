@@ -23,6 +23,19 @@
         <button id="analyzeBtn" type="button" disabled>Analyze</button>
       </div>
 
+      <details class="settings">
+        <summary>Scoring settings</summary>
+        <div class="settings-grid">
+          <label>Inset % <input id="cfgInset" type="number" min="0" max="45" step="1" /></label>
+          <label>Top weight <input id="cfgTop" type="number" min="0" step="0.1" /></label>
+          <label>Middle weight <input id="cfgMid" type="number" min="0" step="0.1" /></label>
+          <label>Bottom weight <input id="cfgBot" type="number" min="0" step="0.1" /></label>
+          <label>Centre bias (0–1) <input id="cfgCenter" type="number" min="0" max="1" step="0.1" /></label>
+          <label>Front-side boost <input id="cfgFront" type="number" min="0" step="0.1" /></label>
+        </div>
+        <small>Dashed box = sampled region; blue edge = guessed front side (brighter half).</small>
+      </details>
+
       <div class="stage">
         <canvas id="canvas"></canvas>
       </div>
