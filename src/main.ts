@@ -5,7 +5,6 @@ import {
   headNeckPolygon,
   rasterizePolygon,
   type CatLandmarks,
-  type Point,
 } from './headRegion';
 import {
   detectCatLandmarks,
@@ -15,62 +14,44 @@ import {
 } from './catLandmarks';
 import { detectBodyKeypoints, loadAnimalPose, type AnimalPoseModel } from './animalPose';
 import {
-  DEFAULT_FRONT_REGION,
   buildFrontRegion,
   estimateOrientation,
   groundContactY,
   keypointSetsCoincide,
   rasterizeFrontRegion,
-  type FrontRegion,
-  type Orientation,
 } from './frontRegion';
-import { KP, SKELETON, type Keypoint } from './keypoints';
+import type { Keypoint } from './keypoints';
 import {
   computeMaskedWhiteness,
   computeSampleRegion,
   computeWhiteness,
   DEFAULT_CONFIG,
-  type FrontSide,
-  type Rect,
   type WhitenessConfig,
 } from './whiteness';
-
-/** How a cat's whiteness was measured. */
-type Method = 'keypoints' | 'landmarks' | 'box';
-
-type DetectedCat = {
-  box: [number, number, number, number]; // x, y, w, h
-  score: number;
-  whiteness: number;
-  method: Method;
-  /** Why we fell back to the box method (only when method === 'box' and landmarks were attempted). */
-  fallbackReason?: string;
-  /** Landmarks we found but did not trust (drawn hollow red), when falling back. */
-  rejected?: CatLandmarks;
-  /** Face landmarks and head/neck polygon, when method === 'landmarks'. */
-  landmarks?: CatLandmarks;
-  headPolygon?: Point[];
-  confidence?: number;
-  /** Body keypoints (17, AP-10K) when the pose model ran, even if the region was rejected. */
-  keypoints?: Keypoint[];
-  /** Front region (face/neck/chest/front legs) built from them, when method === 'keypoints'. */
-  frontRegion?: FrontRegion;
-  orientation?: Orientation;
-  /** Why the keypoint method wasn't used for this cat (when it was enabled). */
-  keypointReason?: string;
-  region: Rect; // sampled pixels, for the overlay
-  frontSide: FrontSide;
-  area: number;
-  bottomY: number;
-  closeness: number;
-};
+import { drawOverlay, type OverlayLayers } from './overlay';
+import { catName } from './ranking';
+import { renderResults } from './resultsView';
+import type { DetectedCat } from './types';
 
 const canvas = document.getElementById('canvas') as HTMLCanvasElement;
 const ctx = canvas.getContext('2d')!;
 const fileInput = document.getElementById('fileInput') as HTMLInputElement;
 const randomBtn = document.getElementById('randomBtn') as HTMLButtonElement;
 const analyzeBtn = document.getElementById('analyzeBtn') as HTMLButtonElement;
-const resultsEl = document.getElementById('results') as HTMLDivElement;
+const resultsEl = document.getElementById('results') as HTMLElement;
+const statusEl = document.getElementById('status') as HTMLElement;
+const statusText = document.getElementById('statusText') as HTMLElement;
+const statusProgress = document.getElementById('statusProgress') as HTMLProgressElement;
+const retryBtn = document.getElementById('retryBtn') as HTMLButtonElement;
+const stageEl = document.getElementById('stage') as HTMLElement;
+const layersEl = document.getElementById('layers') as HTMLFieldSetElement;
+const layerInputs = {
+  boxes: document.getElementById('layerBoxes') as HTMLInputElement,
+  regions: document.getElementById('layerRegions') as HTMLInputElement,
+  points: document.getElementById('layerPoints') as HTMLInputElement,
+  unusedPoints: document.getElementById('layerUnused') as HTMLInputElement,
+};
+const themeSelect = document.getElementById('theme') as HTMLSelectElement;
 
 const cfgInset = document.getElementById('cfgInset') as HTMLInputElement;
 const cfgTop = document.getElementById('cfgTop') as HTMLInputElement;
@@ -107,7 +88,33 @@ function readConfig(): Partial<WhitenessConfig> {
 let model: cocoSsd.ObjectDetection | null = null;
 let faceModels: CatFaceModels | null = null;
 let poseModel: AnimalPoseModel | null = null;
-let currentImage: HTMLImageElement | null = null;
+let hasImage = false;
+let busy = false;
+/** Cats currently drawn on the overlay. */
+let shownCats: DetectedCat[] = [];
+
+type StatusKind = 'info' | 'loading' | 'warning' | 'error';
+
+/** One status line for everything transient; `progress` (0–1) adds a bar. */
+function setStatus(kind: StatusKind, text: string, progress?: number) {
+  statusEl.dataset.kind = kind;
+  // Only touch the text when it changes, so screen readers don't repeat it on every progress tick.
+  if (statusText.textContent !== text) statusText.textContent = text;
+  statusProgress.hidden = progress === undefined;
+  if (progress !== undefined) statusProgress.value = progress;
+}
+
+function setBusy(value: boolean) {
+  busy = value;
+  fileInput.disabled = randomBtn.disabled = busy;
+  analyzeBtn.disabled = busy || !model || !hasImage;
+}
+
+function showIdleStatus() {
+  if (!model) setStatus('loading', 'Loading the cat detector…');
+  else if (hasImage) setStatus('info', 'Photo ready. Press Analyze to rank the cats.');
+  else setStatus('info', 'Ready. Upload a photo with two or more cats, or get a random one.');
+}
 
 // The visible canvas gets overlays drawn on it, so detection and pixel
 // sampling read from this untouched copy of the image instead.
@@ -123,110 +130,176 @@ function requestedPrecision(): Precision {
 /** Load the body-pose model on first use (≈29 MB: 14 MB model + 15 MB ONNX Runtime WASM). */
 async function ensurePoseModel(): Promise<AnimalPoseModel | null> {
   if (poseModel) return poseModel;
+  const text = 'Loading the body-pose model (about 29 MB the first time)…';
   try {
-    resultsEl.textContent = 'Loading body-pose model (about 29 MB the first time)…';
-    poseModel = await loadAnimalPose({
-      onProgress: (f) => (resultsEl.textContent = `Loading body-pose model… ${(f * 100).toFixed(0)}% of the model file`),
-    });
+    setStatus('loading', text);
+    poseModel = await loadAnimalPose({ onProgress: (f) => setStatus('loading', text, f) });
   } catch (err) {
     console.error('Body-pose model failed to load', err);
     cfgKeypoints.checked = false;
     cfgKeypoints.disabled = true;
-    resultsEl.textContent = 'Body-pose model failed to load — using face landmarks / bounding boxes instead.';
   }
   return poseModel;
 }
 
 async function loadModel() {
-  resultsEl.textContent = 'Loading models…';
+  retryBtn.hidden = true;
+  if (!busy) showIdleStatus();
   // The face models are an optional refinement: if they fail to load we keep
   // working with the bounding-box method.
-  const [coco, face] = await Promise.all([
-    cocoSsd.load(),
-    loadCatFaceModels(requestedPrecision()).catch((err) => {
-      console.error('Cat face models failed to load', err);
-      return null;
-    }),
-  ]);
-  model = coco;
-  faceModels = face;
-  cfgLandmarks.disabled = !face;
-  if (!face) cfgLandmarks.checked = false;
-  resultsEl.textContent =
-    'Models ready' +
-    (face ? '' : ' (face landmarks unavailable — using bounding boxes)') +
-    '. Upload a photo or get a random cat image.';
-  analyzeBtn.disabled = false;
+  try {
+    const [coco, face] = await Promise.all([
+      cocoSsd.load(),
+      loadCatFaceModels(requestedPrecision()).catch((err) => {
+        console.error('Cat face models failed to load', err);
+        return null;
+      }),
+    ]);
+    model = coco;
+    faceModels = face;
+    cfgLandmarks.disabled = !face;
+    if (!face) cfgLandmarks.checked = false;
+  } catch (err) {
+    console.error('Cat detector failed to load', err);
+    setStatus('error', 'The cat detector could not be downloaded. Check your connection, then try again.');
+    retryBtn.hidden = false;
+    return;
+  }
+  setBusy(busy);
+  if (busy) return; // a photo is loading; it will set the status when it's done
+  if (faceModels) showIdleStatus();
+  else setStatus('warning', 'Ready, but the face model did not load, so cats will be scored by their whole box.');
 }
 
 function setImage(img: HTMLImageElement) {
-  currentImage = img;
   const maxW = 1000;
   const scale = Math.min(1, maxW / img.width);
   canvas.width = srcCanvas.width = Math.round(img.width * scale);
   canvas.height = srcCanvas.height = Math.round(img.height * scale);
   srcCtx.drawImage(img, 0, 0, canvas.width, canvas.height);
-  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-  resultsEl.textContent = 'Image loaded. Click Analyze.';
+  hasImage = true;
+  stageEl.dataset.empty = 'false';
+  showCats([]);
+  resultsEl.replaceChildren();
 }
 
-fileInput.addEventListener('change', () => {
-  const file = fileInput.files?.[0];
-  if (!file) return;
-  const img = new Image();
-  img.onload = () => setImage(img);
-  img.src = URL.createObjectURL(file);
-});
-
-randomBtn.addEventListener('click', async () => {
-  randomBtn.disabled = true;
-  resultsEl.textContent = 'Fetching random cat…';
+/** Load a photo into the stage, reporting `failure` if it can't be read. */
+async function openImage(getUrl: () => string | Promise<string>, loading: string, failure: string) {
+  if (busy) return;
+  setBusy(true);
+  setStatus('loading', loading);
   try {
-    // CATAAS — no key required. JSON endpoint returns { url, ... }
-    // Fallback: direct image URL if JSON fails.
-    const jsonRes = await fetch('https://cataas.com/cat?json=true');
-    if (!jsonRes.ok) throw new Error('CATAAS JSON failed');
-    const data = await jsonRes.json();
-    const imgUrl: string = data.url ?? 'https://cataas.com/cat';
-
     const img = new Image();
     img.crossOrigin = 'anonymous';
-    img.onload = () => {
-      setImage(img);
-      randomBtn.disabled = false;
-    };
-    img.onerror = () => {
-      resultsEl.textContent = 'Failed to load image (CORS or network). Try upload instead.';
-      randomBtn.disabled = false;
-    };
-    img.src = imgUrl + (imgUrl.includes('?') ? '&' : '?') + 't=' + Date.now();
+    const url = await getUrl();
+    await new Promise<void>((resolve, reject) => {
+      img.onload = () => resolve();
+      img.onerror = () => reject(new Error('Image failed to load'));
+      img.src = url;
+    });
+    setImage(img);
+    setBusy(false);
+    if (retryBtn.hidden) showIdleStatus();
+    else setStatus('error', 'The photo is ready, but the cat detector is not loaded. Try loading it again.');
   } catch (err) {
     console.error(err);
-    resultsEl.textContent = 'Could not fetch random cat. Try again or upload your own.';
-    randomBtn.disabled = false;
+    setBusy(false);
+    setStatus('error', failure);
   }
+}
+
+fileInput.addEventListener('change', async () => {
+  const file = fileInput.files?.[0];
+  if (!file) return;
+  const url = URL.createObjectURL(file);
+  await openImage(() => url, 'Opening your photo…', 'That file could not be opened as an image. Try a JPEG or PNG.');
+  URL.revokeObjectURL(url);
+  fileInput.value = ''; // so choosing the same file again still fires `change`
 });
 
-async function analyze() {
-  if (!model || !currentImage) {
-    resultsEl.textContent = 'Load an image first.';
-    return;
-  }
+randomBtn.addEventListener('click', () =>
+  openImage(
+    async () => {
+      // CATAAS: no key required. The JSON endpoint returns { url, ... }
+      const res = await fetch('https://cataas.com/cat?json=true');
+      if (!res.ok) throw new Error('CATAAS JSON failed');
+      const data = await res.json();
+      const url: string = data.url ?? 'https://cataas.com/cat';
+      return url + (url.includes('?') ? '&' : '?') + 't=' + Date.now();
+    },
+    'Fetching a random cat…',
+    'Could not fetch a random cat. Try again, or upload your own photo.',
+  ),
+);
 
-  resultsEl.textContent = 'Detecting cats…';
-  const predictions = await model.detect(srcCanvas);
+function redraw() {
+  if (!hasImage) return;
+  const layers: OverlayLayers = {
+    boxes: layerInputs.boxes.checked,
+    regions: layerInputs.regions.checked,
+    points: layerInputs.points.checked,
+    unusedPoints: layerInputs.unusedPoints.checked,
+  };
+  // Marks are sized in screen pixels, so they stay legible when a phone shrinks the photo.
+  const unit = canvas.width / (canvas.clientWidth || canvas.width);
+  ctx.drawImage(srcCanvas, 0, 0);
+  drawOverlay(ctx, shownCats, layers, unit);
+}
+
+function showCats(cats: DetectedCat[]) {
+  shownCats = cats;
+  layersEl.hidden = cats.length === 0;
+  canvas.setAttribute(
+    'aria-label',
+    cats.length ? `Photo with ${cats.length} detected cat${cats.length === 1 ? '' : 's'} marked` : 'Selected photo',
+  );
+  redraw();
+}
+
+for (const input of Object.values(layerInputs)) input.addEventListener('change', redraw);
+new ResizeObserver(redraw).observe(canvas);
+
+async function analyze() {
+  if (busy || !model || !hasImage) return;
+  setBusy(true);
+  showCats([]);
+  resultsEl.replaceChildren();
+  const wantedKeypoints = cfgKeypoints.checked;
+  try {
+    const cats = await findCats(model);
+    showCats(cats);
+    renderResults(resultsEl, cats);
+    if (wantedKeypoints && !poseModel) {
+      setStatus('warning', 'The body-pose model did not load, so another method was used for these results.');
+    } else {
+      setStatus('info', 'Analysis finished.');
+    }
+  } catch (err) {
+    console.error('Analysis failed', err);
+    setStatus('error', 'Something went wrong while analyzing this photo. Try again, or use another photo.');
+  } finally {
+    setBusy(false);
+  }
+}
+
+/** Detect every cat in the photo and measure its whiteness and closeness. */
+async function findCats(detector: cocoSsd.ObjectDetection): Promise<DetectedCat[]> {
+  setStatus('loading', 'Looking for cats…');
+  const predictions = await detector.detect(srcCanvas);
 
   const cats: DetectedCat[] = [];
   const config = readConfig();
 
   const found = predictions.filter((pred) => pred.class === 'cat' && pred.score >= 0.4);
+  // Left to right, so the letters follow the photo.
+  found.sort((a, b) => a.bbox[0] - b.bbox[0]);
 
   // Body keypoints first, for every cat, so we can spot cats that were given the same skeleton.
   const pose = cfgKeypoints.checked ? await ensurePoseModel() : null;
   const poses: (Keypoint[] | null)[] = [];
   const poseNotes: (string | undefined)[] = [];
   if (pose) {
-    resultsEl.textContent = 'Finding body keypoints…';
+    setStatus('loading', 'Finding body keypoints…');
     for (const pred of found) {
       try {
         poses.push((await detectBodyKeypoints(pose, srcCanvas, pred.bbox)).keypoints);
@@ -251,6 +324,7 @@ async function analyze() {
     }
   }
 
+  if (found.length) setStatus('loading', 'Measuring whiteness…');
   for (let i = 0; i < found.length; i++) {
     const pred = found[i];
     const [, y, w, h] = pred.bbox;
@@ -265,6 +339,8 @@ async function analyze() {
     const bottomY = kps ? groundContactY(kps, pred.bbox) : y + h;
 
     cats.push({
+      name: catName(i),
+      colorIndex: i,
       box: pred.bbox,
       score: pred.score,
       ...measured,
@@ -277,14 +353,6 @@ async function analyze() {
     });
   }
 
-  if (cats.length < 2) {
-    resultsEl.innerHTML = `Found ${cats.length} cat(s). Need at least 2 to test the formation theory.${
-      cats.length ? '<br>' + methodSummary(cats) : ''
-    }`;
-    drawBoxes(cats);
-    return;
-  }
-
   // Closeness heuristic: larger area + lower bottom (closer to bottom of frame often means closer)
   const maxArea = Math.max(...cats.map(c => c.area));
   const maxBottom = Math.max(...cats.map(c => c.bottomY));
@@ -294,29 +362,7 @@ async function analyze() {
     cat.closeness = areaNorm * 0.6 + bottomNorm * 0.4;
   }
 
-  // Rank by whiteness (higher = more white) and by closeness (higher = closer)
-  const byWhiteness = [...cats].sort((a, b) => b.whiteness - a.whiteness);
-  const byCloseness = [...cats].sort((a, b) => b.closeness - a.closeness);
-
-  // Count ranking agreement (how many positions match)
-  let matches = 0;
-  for (let i = 0; i < cats.length; i++) {
-    if (byWhiteness[i] === byCloseness[i]) matches++;
-  }
-  const agreement = matches / cats.length;
-
-  drawBoxes(cats, byWhiteness);
-
-  const verdict = agreement >= 0.6 ? 'pass' : 'fail';
-  const label = agreement >= 0.6 ? 'Supports theory' : 'Does not clearly support theory';
-
-  resultsEl.innerHTML = `
-    <strong class="${verdict}">${label}</strong> (${(agreement * 100).toFixed(0)}% rank agreement)<br>
-    Detected ${cats.length} cats.<br>
-    <small>Whiteness order (front→back): ${byWhiteness.map((c, i) => `#${i + 1} ${(c.whiteness * 100).toFixed(0)}%`).join(', ')}</small><br>
-    <small>Closeness order: ${byCloseness.map((_, i) => `#${i + 1}`).join(', ')}</small><br>
-    ${methodSummary(cats)}
-  `;
+  return cats;
 }
 
 type Measurement = Pick<
@@ -427,186 +473,20 @@ async function measureWithLandmarks(
 
 const MIN_REGION_PIXELS = 150;
 
-function orientationText(o?: Orientation): string {
-  if (!o) return '';
-  // The body axis (rump → nose), not necessarily where the face looks: a seated cat can turn its head to the camera.
-  const dir = o.pointsToward ? `body points ${o.pointsToward}` : o.headingDeg === null ? '' : 'body points toward/away from the camera';
-  const seen = { face: 'face visible', back: 'seen from behind', side: 'side view' }[o.viewerSees];
-  return [dir, seen].filter(Boolean).join(', ');
-}
-
-function methodSummary(cats: DetectedCat[]): string {
-  const reliable = (c: DetectedCat) => c.keypoints?.filter((k) => k.score >= DEFAULT_FRONT_REGION.minScore).length ?? 0;
-  const parts = cats.map((c, i) => {
-    if (c.method === 'keypoints') {
-      const p = c.frontRegion?.parts;
-      const bits = [
-        `${reliable(c)}/17 keypoints`,
-        p ? `${p.frontLegs} front leg${p.frontLegs === 1 ? '' : 's'}` : '',
-        orientationText(c.orientation),
-      ].filter(Boolean);
-      return `cat ${i + 1}: body keypoints (${bits.join(', ')})`;
-    }
-    const kpNote = c.keypointReason ? `keypoints: ${c.keypointReason}` : '';
-    if (c.method === 'landmarks') {
-      return `cat ${i + 1}: head/neck (conf ${((c.confidence ?? 0) * 100).toFixed(0)}%${kpNote ? '; ' + kpNote : ''})`;
-    }
-    const why = [kpNote, c.fallbackReason].filter(Boolean).join('; ');
-    return `cat ${i + 1}: box${why ? ` (${why})` : ''}`;
-  });
-  const mixed = new Set(cats.map((c) => c.method)).size > 1;
-  return `<small>Method — ${parts.join('; ')}${
-    mixed ? '. <em>Mixed methods: scores are not directly comparable.</em>' : ''
-  }</small>`;
-}
-
-function drawBoxes(cats: DetectedCat[], ordered?: DetectedCat[]) {
-  if (!currentImage) return;
-  ctx.drawImage(currentImage, 0, 0, canvas.width, canvas.height);
-
-  cats.forEach((cat, idx) => {
-    const [x, y, w, h] = cat.box;
-    const rank = ordered ? ordered.indexOf(cat) + 1 : idx + 1;
-    ctx.strokeStyle = rank === 1 ? '#7dcea0' : '#f4d03f';
-    ctx.lineWidth = 3;
-    ctx.strokeRect(x, y, w, h);
-
-    if (cat.method === 'landmarks' && cat.headPolygon && cat.landmarks) {
-      drawHeadRegion(cat.headPolygon, cat.landmarks);
-    }
-    if (cat.method === 'keypoints' && cat.frontRegion) drawFrontRegion(cat.frontRegion);
-    if (cat.keypoints) drawKeypoints(cat.keypoints);
-    if (cat.rejected) drawRejected(cat.rejected);
-    // Box method: sampled region (dashed) + guessed front side (solid edge on that side)
-    const r = cat.region;
-    if (cat.method === 'box') {
-      ctx.save();
-      ctx.setLineDash([6, 4]);
-      ctx.lineWidth = 1.5;
-      ctx.strokeStyle = 'rgba(255,255,255,0.85)';
-      ctx.strokeRect(r.x, r.y, r.w, r.h);
-      ctx.restore();
-    }
-    if (cat.frontSide !== 'none') {
-      const fx = cat.frontSide === 'left' ? r.x : r.x + r.w;
-      ctx.strokeStyle = '#5dade2';
-      ctx.lineWidth = 4;
-      ctx.beginPath();
-      ctx.moveTo(fx, r.y);
-      ctx.lineTo(fx, r.y + r.h);
-      ctx.stroke();
-    }
-    ctx.strokeStyle = rank === 1 ? '#7dcea0' : '#f4d03f';
-    ctx.lineWidth = 3;
-
-    ctx.fillStyle = 'rgba(0,0,0,0.6)';
-    ctx.fillRect(x, y - 22, 150, 20);
-    ctx.fillStyle = '#fff';
-    ctx.font = '14px system-ui';
-    const arrow = cat.frontSide === 'left' ? ' ◀' : cat.frontSide === 'right' ? ' ▶' : '';
-    ctx.fillText(`#${rank} w:${(cat.whiteness * 100).toFixed(0)}${arrow} ${cat.method === 'keypoints' ? '✦' : cat.method === 'landmarks' ? '◉' : '▭'}`, x + 4, y - 6);
-  });
-}
-
-/** Translucent orange union of the front region's shapes (face, neck, chest, front legs). */
-function drawFrontRegion(region: FrontRegion) {
-  // Paint the shapes opaque on a scratch layer, then composite once, so overlaps don't double up.
-  const layer = document.createElement('canvas');
-  layer.width = canvas.width;
-  layer.height = canvas.height;
-  const g = layer.getContext('2d')!;
-  g.fillStyle = g.strokeStyle = '#f5a623';
-  g.lineCap = 'round';
-  for (const c of region.capsules) {
-    g.lineWidth = c.r * 2;
-    g.beginPath();
-    g.moveTo(c.a.x, c.a.y);
-    g.lineTo(c.b.x, c.b.y);
-    g.stroke();
-  }
-  for (const poly of region.polygons) {
-    g.beginPath();
-    poly.forEach((p, i) => (i === 0 ? g.moveTo(p.x, p.y) : g.lineTo(p.x, p.y)));
-    g.closePath();
-    g.fill();
-  }
-  ctx.save();
-  ctx.globalAlpha = 0.32;
-  ctx.drawImage(layer, 0, 0);
-  ctx.restore();
-}
-
-/** Skeleton + keypoints. Dots: white = reliable (score ≥ threshold), hollow = ignored. */
-function drawKeypoints(kps: Keypoint[]) {
-  const min = DEFAULT_FRONT_REGION.minScore;
-  ctx.save();
-  ctx.lineWidth = 2;
-  ctx.strokeStyle = 'rgba(255,255,255,0.75)';
-  for (const [a, b] of SKELETON) {
-    if (kps[a].score >= min && kps[b].score >= min) {
-      ctx.beginPath();
-      ctx.moveTo(kps[a].x, kps[a].y);
-      ctx.lineTo(kps[b].x, kps[b].y);
-      ctx.stroke();
-    }
-  }
-  kps.forEach((p, i) => {
-    const ok = p.score >= min;
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, ok ? 4 : 3, 0, Math.PI * 2);
-    if (ok) {
-      // front-of-cat points (eyes, nose, neck, front limbs) in orange, the rest in white
-      ctx.fillStyle = i <= KP.neck || (i >= KP.leftShoulder && i <= KP.rightFrontPaw) ? '#f5a623' : '#ffffff';
-      ctx.fill();
-      ctx.strokeStyle = '#000';
-      ctx.lineWidth = 1;
-    } else {
-      ctx.strokeStyle = 'rgba(255,255,255,0.5)';
-      ctx.lineWidth = 1.5;
-    }
-    ctx.stroke();
-  });
-  ctx.restore();
-}
-
-/** Hollow red dots: landmarks the model produced but we didn't trust. */
-function drawRejected(lm: CatLandmarks) {
-  ctx.save();
-  ctx.strokeStyle = 'rgba(231,76,60,0.9)';
-  ctx.lineWidth = 2;
-  for (const p of lm) {
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, 4, 0, Math.PI * 2);
-    ctx.stroke();
-  }
-  ctx.restore();
-}
-
-const LANDMARK_COLORS = ['#58d68d', '#58d68d', '#ec7063', '#af7ac5', '#af7ac5', '#af7ac5', '#af7ac5', '#af7ac5', '#af7ac5'];
-
-/** Translucent head/neck polygon plus the nine landmark points (eyes green, mouth red, ears purple). */
-function drawHeadRegion(poly: Point[], lm: CatLandmarks) {
-  ctx.save();
-  ctx.beginPath();
-  poly.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
-  ctx.closePath();
-  ctx.fillStyle = 'rgba(93,173,226,0.28)';
-  ctx.fill();
-  ctx.strokeStyle = '#5dade2';
-  ctx.lineWidth = 2;
-  ctx.stroke();
-  lm.forEach((p, i) => {
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, 4, 0, Math.PI * 2);
-    ctx.fillStyle = LANDMARK_COLORS[i];
-    ctx.fill();
-    ctx.strokeStyle = '#000';
-    ctx.lineWidth = 1;
-    ctx.stroke();
-  });
-  ctx.restore();
-}
-
 analyzeBtn.addEventListener('click', analyze);
+retryBtn.addEventListener('click', loadModel);
+
+// The saved theme is applied by the inline script in index.html, before first paint.
+themeSelect.value = document.documentElement.dataset.theme ?? 'system';
+themeSelect.addEventListener('change', () => {
+  const theme = themeSelect.value;
+  if (theme === 'system') delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = theme;
+  try {
+    localStorage.setItem('theme', theme);
+  } catch {
+    // Storage can be blocked; the choice then lasts for this visit only.
+  }
+});
 
 loadModel();
