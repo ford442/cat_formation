@@ -4,24 +4,88 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Cat Formation</title>
+    <meta name="description" content="Test whether the whitest cat in a photo sits closest to the viewer." />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <script>
+      // Before first paint, so a saved theme doesn't flash.
+      try {
+        const theme = localStorage.getItem('theme');
+        if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
+      } catch {}
+    </script>
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
     <div id="app">
-      <h1>Cat Formation Tester</h1>
-      <p class="theory">
-        Theory: the cat with the most white on the front (neck/face/chest/front legs)
-        should be closest to the viewer, then the next-whitest, etc.
-      </p>
+      <header>
+        <!-- The theory as a picture: the whiter the cat, the nearer the front. -->
+        <svg class="logo" viewBox="0 0 112 72" aria-hidden="true">
+          <defs>
+            <path id="cat" d="M0 60V8q0-4 3-1l10 9h14l10-9q3-3 3 1v52z" />
+          </defs>
+          <use href="#cat" class="cat-back" x="68" y="0" />
+          <use href="#cat" class="cat-mid" x="37" y="5" />
+          <use href="#cat" class="cat-front" x="4" y="11" />
+          <path class="cat-eyes" d="M17 38v5M31 38v5" />
+        </svg>
+        <div class="intro">
+          <h1>Cat Formation Tester</h1>
+          <p>
+            The theory: in a group of cats, the one with the most white on its front (face, neck, chest and front legs)
+            sits closest to the viewer, then the next whitest, and so on.
+          </p>
+        </div>
+        <label class="theme">
+          Theme
+          <select id="theme" autocomplete="off">
+            <option value="system">System</option>
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+          </select>
+        </label>
+      </header>
 
       <div class="controls">
-        <label class="file-label">
+        <label class="button">
           Upload photo
           <input type="file" id="fileInput" accept="image/*" />
         </label>
         <button id="randomBtn" type="button">Random cat image</button>
-        <button id="analyzeBtn" type="button" disabled>Analyze</button>
+        <button id="analyzeBtn" class="primary" type="button" disabled>Analyze</button>
+        <div id="status" data-kind="loading">
+          <span class="status-icon" aria-hidden="true"></span>
+          <span id="statusText" role="status">Loading the cat detector…</span>
+          <progress id="statusProgress" max="1" value="0" aria-label="Download progress" hidden></progress>
+          <button id="retryBtn" type="button" hidden>Load detector again</button>
+        </div>
       </div>
+
+      <main>
+        <div class="photo">
+          <div id="stage" class="stage" data-empty="true">
+            <p class="empty">Your photo appears here. Pick one with two or more cats.</p>
+            <canvas id="canvas" role="img" aria-label="No photo selected"></canvas>
+          </div>
+          <fieldset id="layers" hidden>
+            <legend>Show on photo</legend>
+            <label><input id="layerBoxes" type="checkbox" checked /> Cats</label>
+            <label><input id="layerRegions" type="checkbox" checked /> Sampled region</label>
+            <label><input id="layerPoints" type="checkbox" checked /> Points</label>
+            <label><input id="layerUnused" type="checkbox" /> Unused points</label>
+            <details>
+              <summary>What the marks mean</summary>
+              <ul>
+                <li><b>Corner brackets and letter:</b> a detected cat, in the same color as in the results.</li>
+                <li><b>Solid outline:</b> the area scored for whiteness, found from the face or body points.</li>
+                <li><b>Dashed outline:</b> the area scored when no reliable points were found. A thick edge marks the brighter side, guessed to be the front.</li>
+                <li><b>Filled dots:</b> face or body points. White ones are not on the front of the cat.</li>
+                <li><b>Hollow dots:</b> points that were too unreliable to use.</li>
+              </ul>
+            </details>
+          </fieldset>
+        </div>
+        <section id="results" aria-label="Results"></section>
+      </main>
 
       <details class="settings">
         <summary>Scoring settings</summary>
@@ -43,22 +107,10 @@
           time, then falls back to face landmarks and the box when a cat's keypoints aren't reliable
         </label>
         <small>
-          Keypoint mode: orange area = scored front region (face, neck, chest, front legs), dots = the 17 body keypoints
-          (orange = front of the cat, white = rest, hollow = ignored as unreliable). Ground contact for the closeness
-          ranking is then the lowest reliable paw instead of the box bottom.
-        </small>
-        <small>
-          Landmark mode: blue polygon = scored head/neck region, dots = eyes (green), mouth (red), ears (purple).
-          Box mode: dashed box = sampled region; blue edge = guessed front side (brighter half). The
-          settings above apply to box mode; the landmark region ignores them except the white threshold.
+          The numbers above apply only to cats scored by their whole box. With body keypoints, closeness uses the lowest
+          reliable paw instead of the bottom of the box.
         </small>
       </details>
-
-      <div class="stage">
-        <canvas id="canvas"></canvas>
-      </div>
-
-      <div id="results"></div>
     </div>
     <script type="module" src="/src/main.ts"></script>
   </body>

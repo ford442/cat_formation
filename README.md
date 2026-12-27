@@ -20,6 +20,13 @@ Upload or capture a photo of multiple cats → detect them → score "front whit
 - Simple color analysis for the whiteness score (on that region, or on the bounding-box crop as a fallback)
 - Heuristics for "front of view" (bounding-box size + vertical position)
 
+## Reading the results
+
+Each cat gets a letter (left to right) and a color, used both on the photo and in the results. The results show the
+verdict, the predicted order (whitest first) above the order in the photo (closest first), a score table, and how each
+cat was measured. The checkboxes under the photo hide or show each kind of mark. The page follows the system's light or
+dark theme unless you pick one.
+
 ## Random cat images
 
 The app includes a "Random cat image" button that pulls from [CATAAS](https://cataas.com/) (Cat as a Service). No API key required.
@@ -49,7 +56,7 @@ For each coco-ssd cat box the app tries to find the face and score only the head
 
 The models output no confidence, so "confidence" here is run-to-run agreement (1 − mean landmark disagreement / 0.7, in eye distances; rejected above 0.35). In a quick test on ~15 stock photos the gate accepted close-ups and upright cats and rejected rolled, lying, small, or crowded faces (kitten piles) — those correctly use the box method. It's a heuristic, not a benchmark; thresholds live in `DEFAULT_ASSESS` in `src/headRegion.ts`.
 
-Overlay: blue polygon = scored head/neck region, dots = eyes (green), mouth (red), ears (purple); hollow red dots = landmarks found but rejected (the cat then uses the box method, shown as the dashed region). Labels end in ◉ (landmarks) or ▭ (box). If cats in one photo use different methods, the results say so, since the scores aren't directly comparable. The "Use face landmarks" checkbox in the settings panel turns the whole thing off.
+Overlay: a solid outline marks the scored head/neck region and filled dots mark the landmarks; a dashed outline marks the box method's region. Landmarks that were found but rejected are hidden unless "Unused points" is ticked. If cats in one photo use different methods, the results say so, since the scores aren't directly comparable. The "Use face landmarks" checkbox in the settings panel turns the whole thing off.
 
 ### Model variants
 
@@ -71,11 +78,12 @@ priority is body keypoints → face landmarks → box, per cat, and the results 
 - Ground contact for the closeness ranking becomes the lowest reliable paw instead of the box bottom (unvalidated).
 - First use downloads ≈29 MB (14 MB model + 15 MB ONNX Runtime WASM; ≈16 MB compressed) and takes ≈170 ms per cat
   on one CPU thread in headless Chromium (see the doc for the full latency table).
-- Overlay: orange area = scored region; dots = keypoints (orange = front of the cat, white = rest, hollow = ignored).
+- Overlay: outline = scored region; dots = keypoints (cat's color = front of the cat, white = rest, hollow = ignored, shown
+  with "Unused points").
 
 The investigation (candidate models, accuracy on held-out cats, browser performance, what is *not* verified) is in
 [`docs/keypoint-models.md`](docs/keypoint-models.md); scripts to reproduce it are in [`tools/keypoints/`](tools/keypoints/).
 
 ## Status
 
-Whiteness scoring lives in `src/whiteness.ts` and the landmark geometry/confidence logic in `src/headRegion.ts` (both pure, unit-tested with `npm test`); `src/catLandmarks.ts` wraps the TF.js models. Body keypoints: `src/keypoints.ts` (pure crop/decode maths, tested against a Python reference), `src/frontRegion.ts` (pure region/orientation geometry) and `src/animalPose.ts` (onnxruntime-web). Box-mode scoring has inset, top/middle/bottom row weights, centre bias, and a left/right brightness-gradient guess of the front-facing side, all configurable from the "Scoring settings" panel; those settings don't affect landmark mode (except the white threshold).
+Whiteness scoring lives in `src/whiteness.ts` and the landmark geometry/confidence logic in `src/headRegion.ts` (both pure, unit-tested with `npm test`); `src/catLandmarks.ts` wraps the TF.js models. Body keypoints: `src/keypoints.ts` (pure crop/decode maths, tested against a Python reference), `src/frontRegion.ts` (pure region/orientation geometry) and `src/animalPose.ts` (onnxruntime-web). Presentation: `src/overlay.ts` (canvas marks), `src/labelLayout.ts` (label placement), `src/ranking.ts` (order comparison) and `src/resultsView.ts` (results panel). Box-mode scoring has inset, top/middle/bottom row weights, centre bias, and a left/right brightness-gradient guess of the front-facing side, all configurable from the "Scoring settings" panel; those settings don't affect landmark mode (except the white threshold).
